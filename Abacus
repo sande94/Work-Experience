@@ -1,0 +1,135 @@
+Who drives DQ?
+
+Writes: the Memory Controller (MC) drives the DQ bus.
+
+MC sets mc_doe_pad_doe_o = 1 → enables its output drivers.
+
+MC drives mc_data_pad_o onto the shared DQ.
+
+Reads: the selected memory device drives the DQ bus.
+
+MC sets mc_doe_pad_doe_o = 0 → tri-states its outputs.
+
+The selected device drives data after its access latency.
+
+Your top already wires the tri-state correctly:
+
+// From your top.sv
+assign mpif.mc_data_pad_i = (mpif.mc_doe_pad_doe_o == 0) ? mc_dq : 32'hz; // device→MC on reads
+assign mc_dq = (mpif.mc_doe_pad_doe_o == 1) ? mpif.mc_data_pad_o : 32'hz; // MC→device on writes
+
+Example: Address → CS decode → DQ drive
+
+Assume:
+
+CS3_START = 32'h0100_0000, CS3_END = 32'h011F_FFFF
+
+BA_MASK[3]=1, CSC3.EN=1, CSC3.SEL[3]=1
+
+Active-low CS bus: mc_cs_pad_o_[7:0] (1 = idle, 0 = selected)
+
+1) Sequence issues a WB WRITE
+addr = 32'h0100_0040   // inside CS3 window
+data = 32'hDEAD_BEEF
+sel  = 4'hF
+we   = 1 (write)
+
+
+Driver sets: wb_addr_i, wb_data_i, wb_sel_i, wb_we_i=1, wb_cyc_i=1, wb_stb_i=1.
+
+2) DUT decodes the address and masks
+
+Checks MEM space: addr[31:29] == 3'b000 → true
+
+Range hit: CS3_START <= addr <= CS3_END → hit CS3
+
+Apply enables: cs_drive_hi = cs_raw_hi & ba_mask & csc_en & csc_sel_ok
+
+Results in cs_drive_hi = 8'b0000_1000
+
+Drive pins (active-low): mc_cs_pad_o_ = ~cs_drive_hi = 8'b1111_0111
+→ Only CS3 is low
+
+3) WRITE data path (MC drives DQ)
+
+MC asserts write strobes (e.g., mc_we_pad_o_ = 0, mc_oe_pad_o_ = 1)
+
+Crucial: mc_doe_pad_doe_o = 1 → MC drives the bus
+
+MC puts mc_data_pad_o = 32'hDEAD_BEEF (masked by SEL/DQM if needed)
+
+The CS3 memory sees its CS low and WE low, latches the data.
+
+WB side gets wb_ack_o = 1, driver completes the transfer.
+
+4) READ data path (device drives DQ)
+
+For a read to the same address:
+
+MC asserts read strobes (e.g., mc_we_pad_o_ = 1, mc_oe_pad_o_ = 0)
+
+Crucial: mc_doe_pad_doe_o = 0 → MC tri-states; device will drive
+
+After device-specific latency (SRAM: fixed; SDRAM: CL cycles), device drives DQ
+
+Your top wiring passes that into mc_data_pad_i; WB read completes with wb_ack_o=1
+
+Where “X/Contention” comes from
+
+Two CS low (decode bug) and a read occurs → two devices may drive DQ at once → X.
+
+Or, during a read, MC mistakenly keeps mc_doe_pad_doe_o = 1 while device drives → MC vs device contention → X.
+
+Waveform tells the story:
+
+mc_cs_pad_o_ has two zeros simultaneously
+
+mc_doe_pad_doe_o wrong value for direction
+
+mc_dq / mc_data_pad_i show X
+
+Byte lanes (brief)
+
+On writes, WB SEL[3:0] → mask lanes
+
+SRAM/FLASH: merge per byte
+
+SDRAM: generate mc_dqm_pad_o from SEL (mind polarity/order)
+
+On reads, all lanes typically valid; SDRAM applies DQM timing if needed.
+
+TL;DR path
+
+WB txn → DUT decodes addr to one CS (gated by BA_MASK/CSC) → sets direction (mc_doe_pad_doe_o) → WRITE: MC drives mc_data_pad_o → READ: device drives, MC listens → ACK completes WB side.
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+Who drives DQ, and when?
+
+DQ is a bidirectional bus:
+
+WRITE: the controller drives DQ out to the memory.
+
+READ: the selected memory drives DQ back to the controller.
+----------------------------------------------------------------
+Step-by-step example (concrete)
+
+Say WB wants to write 0xDEAD_BEEF to CS3 at 0x0100_0040:
+
+WB driver asserts wb_cyc/stb, wb_we=1, wb_addr=0x0100_0040, wb_data_i=DEAD_BEEF, wb_sel=F.
+
+DUT decodes address → CS3 window → checks BA_MASK[3] & CSC3.EN → OK.
+
+FSM enters WRITE:
+
+mc_cs_pad_o_ = 1111_0111 (bit 3 low),
+
+mc_we_pad_o_ = 0, mc_oe_pad_o_ = 1,
+
+mc_doe_pad_doe_o = 1 (controller drives),
+
+mc_data_pad_o = 0xDEAD_BEEF (with byte masks if needed).
+
+Device latches data; DUT asserts wb_ack_o; WB completes.
+
+For a read to the same address:
+
+FSM asserts CS3, sets mc_oe_pad_o_=0, mc_we_pad_o_=1, tri-states DQ (mc_doe_pad_doe_o=0), waits device latency, then samples mc_data_pad_i and acks WB.
