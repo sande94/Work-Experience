@@ -1,0 +1,162 @@
+12 injected RTL bugs you can “find” from TB
+1) Partial-write merge bug (SEL lanes swapped)
+
+Injected bug: byte-enable mask built as {sel[0],sel[1],sel[2],sel[3]} (endianness reversed).
+
+Why you checked: spec says unused lanes must be preserved. Partial writes are common on Wishbone.
+
+Stimulus: write A=0x1000: 0xA1B2C3D4, then write with sel=4'b0101 and wdata=0xEEFFEEFF; read back.
+
+TB saw: expected EEB2EED4, got A1FFB2FF.
+
+Fix: correct mask generation / lane ordering.
+
+2) Reset defaults wrong / sticky X on register read
+
+Injected bug: CSR/TMS flops lack reset values; mux returns raw Q at first read.
+
+Why you checked: first read after reset should match POR table.
+
+Stimulus: after reset, sweep all reg addresses (except holes) and compare to a defaults table.
+
+TB saw: for CSR, got 32'hxxxx_xxxx once; later reads OK. X-check fired.
+
+Fix: add explicit resets or gate ack until regs initialized.
+
+3) RSVD bits writable
+
+Injected bug: write-data not masked; RSVD bits store and read back.
+
+Why you checked: spec says RSVD must read 0 and ignore writes.
+
+Stimulus: write all 1’s to each reg, read back, verify (read & RSVD_MASK)==0.
+
+TB saw: some RSVD bits read as 1.
+
+Fix: mask on write; hard-zero on read mux.
+
+4) W1C status doesn’t clear
+
+Injected bug: W1C field treated as RW.
+
+Why you checked: common semantic mistake.
+
+Stimulus: set status bits via activity; write 1 to those bits; read back.
+
+TB saw: bits remained 1.
+
+Fix: implement q <= q & ~wdata.
+
+5) BA_MASK alias / region overlap
+
+Injected bug: address decode uses & instead of compare against mask window → overlapping CS windows.
+
+Why you checked: alias breaks shadow memory consistency.
+
+Stimulus: boundary probes: for each CS window, write distinct tag, then read same addresses from other CS windows.
+
+TB saw: reads from CS1 echo data written to CS0 at specific addresses.
+
+Fix: correct base/mask decode; add “no-overlap” check in RTL.
+
+6) Chip-select enable ignored
+
+Injected bug: chip_select_en not gated in decode path.
+
+Why you checked: disabling CS must block traffic.
+
+Stimulus: program CSx.en=0; attempt writes into its range; read back from a different CS mirror memory.
+
+TB saw: data in disabled region still changes.
+
+Fix: gate address hit with en.
+
+7) Burst length off-by-one (N+1 beats)
+
+Injected bug: counter compares == BL instead of == BL-1.
+
+Why you checked: classic.
+
+Stimulus: program BL=4; write pattern {D0..D3}; count read beats by counting read ACKs with unique data; expect 4, saw 5 (last duplicated / garbage).
+
+Fix: terminate after BL-1.
+
+8) Burst address increment wrong (byte vs word)
+
+Injected bug: address += 1 instead of +(DATA_BYTES).
+
+Why you checked: your waves showed adjacent beats reusing bytes.
+
+Stimulus: BL=4, base address aligned; write 0x01020304 then 0x11121314 etc.; read back sequence—bytes from adjacent beats overlap.
+
+TB saw: word reassembled from mixed bytes.
+
+Fix: increment by bus-width in bytes.
+
+9) Read-after-write hazard (stale read)
+
+Injected bug: write buffer commits after read path samples.
+
+Why you checked: sanity RAW test should pass at single-cycle gap.
+
+Stimulus: write A; on next cycle read A; compare.
+
+TB saw: first read returns old data; subsequent read OK.
+
+Fix: bypass/forwarding for same address or stall read until write commits.
+
+10) SDRAM row-hit/miss mis-detect
+
+Injected bug: open-row table indexed by bank incorrectly.
+
+Why you checked: latency of first access to a new row should be longer than row-hit per spec (Trp/Trcd).
+
+Stimulus: program TMS (Trp/Trcd), then:
+
+Access (B0,R0,Cx) → measure ACK latency L0
+
+Access (B0,R0,Cy) → measure Lhit (should be smaller)
+
+Access (B0,R1,Cz) → measure Lmiss (should ≈ L0)
+
+TB saw: (3) had same latency as hit → no PRE/ACT inserted.
+
+Fix: correct row tracker bank index; enforce PRE+ACT on miss.
+
+11) tRCD/tRP/tRAS guard violation
+
+Injected bug: scheduler issues READ too early after ACT; PRE too soon after ACT.
+
+Why you checked: your measured latencies were suspiciously low vs programmed TMS.
+
+Stimulus: configure small but legal timings, then issue sequences ACT→READ and WRITE→PRE on same bank; in monitor, time the cycles between command tags (or infer via WB ACK latency deltas).
+
+TB saw: ACT→READ gap smaller than TMS.Trcd; WRITE→PRE smaller than Twr/Tras.
+
+Fix: add counters per bank and block early issue.
+
+12) CAS latency (CL) applied wrong
+
+Injected bug: CL value off by 1 (samples data one cycle early).
+
+Why you checked: first READ returns garbage then stabilizes.
+
+Stimulus: set CL=3, BL=4; issue READ; capture first data beat cycle index relative to READ accept; expect 3 cycles; observed 2.
+
+Fix: fix CL pipeline tap.
+
+How to write this up in your test plan (how you “found” them)
+
+For each bug above, your narrative can follow this structure:
+
+What made me test it: tie back to spec bullets (e.g., “RSVD must read 0”, “BL=4 means four beats”, “row-miss requires PRE+ACT”, “SEL preserves untouched bytes”, “CL=3 implies 3-cycle latency”).
+
+Stimulus I used: the exact short sequence you drove (addresses, data, SEL, CS, TMS values).
+
+What the TB checked (procedural): shadow memory compare, latency measurement, X check, timeout, boundary probe.
+
+What I observed: the failing log line and a quick wave signature (e.g., extra ACK, stale data on first read, alias at boundary, X on first CSR read).
+
+Likely root cause & fix: one-liner you propose to the designer.
+
+If you paste your exact BFM signal names, I’ll tailor the code snippets (read/write tasks, latency counters, boundary probe function) to your env so you can drop them straight into wb_gen and your monitor.
